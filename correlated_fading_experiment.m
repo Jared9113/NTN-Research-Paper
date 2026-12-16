@@ -20,6 +20,7 @@
 % include fading).
 
 clc; clear;
+% SNR0_dB is interpreted as Eb/N0 (per-bit) in dB.
 SNR0_dB = 8; delta_f_SCS = 15e3; L_bits = 100; K_dB = 7;
 N_TRIALS = 20000;
 

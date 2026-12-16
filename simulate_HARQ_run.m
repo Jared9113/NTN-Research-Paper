@@ -26,6 +26,7 @@ function stats = simulate_HARQ_run(sim_time, dt, N_steps, N_UE, area_size, ...
 % needed per success) - it no longer feeds into the PER calculation.
 
 if nargin < 17 || isempty(PERmodel)
+    % SNR0_dB is interpreted as Eb/N0 (per-bit) in dB.
     PERmodel = struct('SNR0_dB', 8, 'delta_f_SCS', 15e3, 'L_bits', 100);
 end
 if ~isfield(PERmodel, 'K_dB')
@@ -88,6 +89,7 @@ for t = 1:N_steps
         fD_residual = fD - fD_nom;
 
         fading_dB = rician_fading_dB(PERmodel.K_dB);
+        % SNR0_dB is interpreted as Eb/N0 (per-bit) in dB.
         PER = per_from_doppler(fD_residual, PERmodel.SNR0_dB + fading_dB, ...
             PERmodel.delta_f_SCS, PERmodel.L_bits);
 

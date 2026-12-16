@@ -29,6 +29,7 @@ if nargin < 18 || isempty(PERmodel)
     % instead crashes success to ~15-20% for every scheme (verified),
     % while SNR0=8dB gives sensible, non-saturated, differentiated
     % results (~84-90% success) consistent with what Table I documents.
+    % SNR0_dB is interpreted as Eb/N0 (per-bit) in dB.
     PERmodel = struct('SNR0_dB', 8, 'delta_f_SCS', 15e3, 'L_bits', 100);
 end
 if ~isfield(PERmodel, 'K_dB')
@@ -106,9 +107,84 @@ for u = 1:N_UE
 end
 Trem_matrix = steps_after * dt;
 
+% Residual-Doppler state for every (t,u), precomputed once next to
+% Trem_matrix with the SAME local function (ue_doppler_state) that defines
+% the link check (PL_threshold), raw/residual Doppler and category - the
+% scheduling loop below just reads these matrices, so the scheduler and the
+% deferral rule can never disagree. Computed only where vis_matrix is true,
+% exactly the (t,u) set the old in-loop code evaluated; uses no random
+% numbers, so the main random stream is untouched.
+link_matrix  = false(N_steps, N_UE); % visible AND PL <= PL_threshold
+cat_matrix   = zeros(N_steps, N_UE); % 0 = not linked, 1..4 = Clean..Critical
+fD_matrix    = zeros(N_steps, N_UE);
+fDres_matrix = zeros(N_steps, N_UE);
+for u = 1:N_UE
+    for t = 1:N_steps
+        if vis_matrix(t,u)
+            [link_matrix(t,u), fD_matrix(t,u), fDres_matrix(t,u), cat_matrix(t,u)] = ...
+                ue_doppler_state(sat_pos(t,:), sat_vel(t,:), UE_pos(u,:), fc, c, ...
+                PL_threshold, nadir_ref, cat_bounds_kHz);
+        end
+    end
+end
+
+% ---- Optional Doppler-clean time (deferral) rule -----------------------
+% A pending message whose UE is currently in category >= defer_min_cat is
+% held (no slots used, nothing else changed) if the UE is predicted to be
+% linked AND in category <= defer_target_cat within defer_max_s. Needs the
+% same trajectory/UE-position knowledge as Trem. defer_max_s = 0 (default)
+% turns the rule off and leaves every result bit-identical to before.
+defer_max_s        = param_or_default(DAARS_params, 'defer_max_s', 0);
+defer_min_cat      = param_or_default(DAARS_params, 'defer_min_cat', 3);
+defer_target_cat   = param_or_default(DAARS_params, 'defer_target_cat', 2);
+defer_est_sigma_Hz = param_or_default(DAARS_params, 'defer_est_sigma_Hz', 0);
+defer_on = defer_max_s > 0;
+if defer_on
+    % Decision category: oracle residual Doppler, or residual + Gaussian
+    % estimate error (one draw per UE per step) from a SEPARATE stream so
+    % the main stream's draws are not consumed by the decision.
+    dec_cat = cat_matrix;
+    if defer_est_sigma_Hz > 0
+        est_seed = param_or_default(DAARS_params, 'defer_rng_seed', []);
+        if isempty(est_seed)
+            rs = rng; % reading the settings consumes no random numbers
+            est_seed = mod(double(rs.Seed) + 7919, 2^32);
+        end
+        est_stream = RandStream('mt19937ar', 'Seed', est_seed);
+        est_noise = defer_est_sigma_Hz * randn(est_stream, N_steps, N_UE);
+        for u = 1:N_UE
+            for t = 1:N_steps
+                if link_matrix(t,u)
+                    dec_cat(t,u) = doppler_category(fDres_matrix(t,u) + est_noise(t,u), cat_bounds_kHz);
+                end
+            end
+        end
+    end
+    if isfield(DAARS_params, 'defer_test_dec_cat') % unit-test hook only
+        dec_cat = DAARS_params.defer_test_dec_cat;
+    end
+    % steps_to_good(t,u): steps from t to the first step at which the UE is
+    % linked and (decision) category <= defer_target_cat; 0 if already good,
+    % Inf if never within the simulated pass. One backward pass.
+    good = link_matrix & dec_cat >= 1 & dec_cat <= defer_target_cat;
+    steps_to_good = inf(N_steps+1, N_UE);
+    for t = N_steps:-1:1
+        steps_to_good(t,:) = steps_to_good(t+1,:) + 1;
+        steps_to_good(t, good(t,:)) = 0;
+    end
+    steps_to_good = steps_to_good(1:N_steps,:);
+end
+
 msg_status    = zeros(size(msg_queue,1),1); % 0: pending, 1: success, -1: failed
 msg_done_time = NaN(size(msg_queue,1),1);
 msg_reps      = zeros(size(msg_queue,1),1);
+% Deferral-rule / diagnostics bookkeeping (no effect on scheduling)
+msg_attempt_time  = NaN(size(msg_queue,1),1);   % time of the (single) attempt, NaN if never scheduled
+msg_ever_deferred = false(size(msg_queue,1),1);
+msg_hold_start    = NaN(size(msg_queue,1),1);   % step at which the current hold episode began
+msg_defer_time    = zeros(size(msg_queue,1),1); % total wall-clock time held (s)
+max_defer_episode = 0;
+defer_selfcheck   = param_or_default(DAARS_params, 'defer_selfcheck', false);
 
 slots_used = 0;
 total_success = 0;
@@ -124,41 +200,24 @@ PER_debug = [];
 for t = 1:N_steps
     curr_time = (t-1)*dt;
 
-    vis = vis_matrix(t,:)';
-    doppler_cat = zeros(N_UE,1); % 1=Clean, 2=Mod, 3=Sev, 4=Crit
-    fD_all = zeros(N_UE,1);          % raw Doppler per UE at this step
-    fD_residual_all = zeros(N_UE,1); % residual Doppler per UE at this step
+    % Per-step Doppler state, read from the precompute above (same local
+    % function ue_doppler_state; link outage -> vis false, category 0).
+    vis = link_matrix(t,:)';
+    doppler_cat = cat_matrix(t,:)';       % 1=Clean, 2=Mod, 3=Sev, 4=Crit
+    fD_all = fD_matrix(t,:)';             % raw Doppler per UE at this step
+    fD_residual_all = fDres_matrix(t,:)'; % residual Doppler per UE at this step
     Trem = Trem_matrix(t,:)';
-
-    for u = 1:N_UE
-        if vis(u)
-            d = compute_distance(sat_pos(t,:), UE_pos(u,:));
-            PL = compute_path_loss(d, fc, c);
-            if PL > PL_threshold
-                vis(u) = false; % Link outage
-                continue;
-            end
-
-            v_rel = sat_vel(t,:);
-            r_rel = sat_pos(t,:) - UE_pos(u,:);
-            fD = calculate_doppler(fc, c, v_rel, r_rel);
-
-            r_rel_nom = sat_pos(t,:) - nadir_ref;
-            fD_nom = calculate_doppler(fc, c, v_rel, r_rel_nom);
-            fD_residual = fD - fD_nom;
-
-            fD_all(u) = fD;
-            fD_residual_all(u) = fD_residual;
-
-            abs_fd_res_kHz = abs(fD_residual)/1e3;
-            if abs_fd_res_kHz < cat_bounds_kHz(1)
-                doppler_cat(u) = 1;
-            elseif abs_fd_res_kHz < cat_bounds_kHz(2)
-                doppler_cat(u) = 2;
-            elseif abs_fd_res_kHz < cat_bounds_kHz(3)
-                doppler_cat(u) = 3;
+    if defer_selfcheck
+        % Optional check (tests only): recompute this step in-loop with the
+        % same local function and require identical results.
+        for u = 1:N_UE
+            if vis_matrix(t,u)
+                [ok_c, fD_c, fDres_c, cat_c] = ue_doppler_state(sat_pos(t,:), sat_vel(t,:), ...
+                    UE_pos(u,:), fc, c, PL_threshold, nadir_ref, cat_bounds_kHz);
+                assert(ok_c == vis(u) && fD_c == fD_all(u) && fDres_c == fD_residual_all(u) ...
+                    && cat_c == doppler_cat(u), 'in-loop Doppler state differs from precompute');
             else
-                doppler_cat(u) = 4;
+                assert(~vis(u) && doppler_cat(u) == 0);
             end
         end
     end
@@ -174,6 +233,27 @@ for t = 1:N_steps
     [~, sort_idx] = sortrows([pending(:,6), pending(:,5)], [-1 1]);
     pending = pending(sort_idx,:);
 
+    % Deferral decision for every pending message at this step (evaluated
+    % before the slot loop so held time is tracked even when slots run out).
+    if defer_on
+        lin = t + (pending(:,4)-1)*N_steps;
+        hold_msg = dec_cat(lin) >= defer_min_cat & steps_to_good(lin)*dt <= defer_max_s;
+        for p = 1:size(pending,1)
+            idx = pending(p,1);
+            if hold_msg(p)
+                if isnan(msg_hold_start(idx)), msg_hold_start(idx) = t; end
+                msg_ever_deferred(idx) = true;
+            elseif ~isnan(msg_hold_start(idx))
+                ep = (t - msg_hold_start(idx))*dt; % wall-clock length of this hold episode
+                msg_defer_time(idx) = msg_defer_time(idx) + ep;
+                max_defer_episode = max(max_defer_episode, ep);
+                msg_hold_start(idx) = NaN;
+            end
+        end
+    else
+        hold_msg = false(size(pending,1),1);
+    end
+
     slots_avail = Nslots_per_step;
 
     for p = 1:size(pending,1)
@@ -183,6 +263,10 @@ for t = 1:N_steps
         idx = pending(p,1);
         ue = pending(p,4);
         msg_type = pending(p,2);
+
+        if hold_msg(p)
+            continue; % Doppler-clean time rule: hold, use no slots, stays pending
+        end
 
         Nrep = 1;
         switch doppler_cat(ue)
@@ -207,6 +291,7 @@ for t = 1:N_steps
         Nrep = min(Nrep, DAARS_params.Nrep_max);
 
         if slots_avail < Nrep, continue; end
+        msg_attempt_time(idx) = curr_time;
 
         % Fading is drawn fresh HERE, once per transmission attempt, not
         % once per UE per timestep - it must apply to the whole burst of
@@ -224,6 +309,7 @@ for t = 1:N_steps
         % never across retries - a chase-combining bonus here was a
         % stray addition that didn't belong to this baseline's design.
         fading_dB = rician_fading_dB(PERmodel.K_dB);
+        % SNR0_dB is interpreted as Eb/N0 (per-bit) in dB.
         PER = per_from_doppler(fD_residual_all(ue), PERmodel.SNR0_dB + fading_dB, ...
             PERmodel.delta_f_SCS, PERmodel.L_bits);
         PER = min(1, PER * PERmodel.PER_scale); % sensitivity-analysis hook, no-op at scale=1
@@ -293,6 +379,62 @@ stats.orig_times = orig_times;       % per-message generation time - see the mat
 stats.UE_pos = UE_pos; % the ACTUAL positions this run used, whether
                         % generated internally or passed in
 
+% ---- Added statistics (deferral rule + diagnostics); none of these feed
+% back into the scheduler. Deferral stats are 0/NaN when the rule is off.
+% Hold episodes still open at the end (cannot normally happen: the release
+% step is a linked step, so the message is pending there) are closed at the
+% end of the simulation.
+open_ep = ~isnan(msg_hold_start);
+if any(open_ep)
+    ep = (N_steps + 1 - msg_hold_start(open_ep))*dt;
+    msg_defer_time(open_ep) = msg_defer_time(open_ep) + ep;
+    max_defer_episode = max([max_defer_episode; ep]);
+end
+stats.n_deferred_msgs = sum(msg_ever_deferred);
+stats.frac_deferred = stats.n_deferred_msgs / max(1, Ntot);
+if stats.n_deferred_msgs > 0
+    stats.mean_defer_time_s = mean(msg_defer_time(msg_ever_deferred));
+    stats.max_defer_time_s = max(msg_defer_time(msg_ever_deferred));
+    stats.frac_defer_then_success = mean(msg_status(msg_ever_deferred) == 1);
+else
+    stats.mean_defer_time_s = NaN;
+    stats.max_defer_time_s = NaN;
+    stats.frac_defer_then_success = NaN;
+end
+stats.max_defer_episode_s = max_defer_episode;
+succ_delays = msg_done_time(msg_status==1) - orig_times(msg_status==1);
+if isempty(succ_delays)
+    stats.delay_p95 = NaN;
+else
+    stats.delay_p95 = prctile(succ_delays, 95); % computed with or without the rule
+end
+stats.msg_attempt_time = msg_attempt_time;
+stats.msg_ever_deferred = msg_ever_deferred;
+stats.msg_defer_time = msg_defer_time;
+% Time-in-category of linked UE-steps (true residual Doppler), counts 1..4.
+stats.cat_steps = [sum(cat_matrix(:)==1), sum(cat_matrix(:)==2), sum(cat_matrix(:)==3), sum(cat_matrix(:)==4)];
+% Upper bound for ANY scheduler, incl. an oracle with unlimited retries: a
+% message can only ever succeed if its UE has at least one linked step at
+% or after its arrival time.
+last_link_time = -inf(N_UE,1);
+for u = 1:N_UE
+    tl = find(link_matrix(:,u), 1, 'last');
+    if ~isempty(tl), last_link_time(u) = (tl-1)*dt; end
+end
+if Ntot == 0
+    stats.oracle_success_bound = NaN;
+else
+    stats.oracle_success_bound = mean(msg_queue(:,4) <= last_link_time(msg_queue(:,3)));
+end
+if param_or_default(DAARS_params, 'defer_return_debug', false)
+    stats.debug.link_matrix = link_matrix;
+    stats.debug.cat_matrix = cat_matrix;
+    if defer_on
+        stats.debug.dec_cat = dec_cat;
+        stats.debug.steps_to_good = steps_to_good;
+    end
+end
+
 % DEBUG PRINTS (no plotting)
 fprintf('\n--- Doppler and PER statistics for this run (DAARS) ---\n');
 fprintf('Raw Doppler (kHz): min %.2f, max %.2f, mean %.2f, std %.2f\n', ...
@@ -305,3 +447,48 @@ end
 
 % per_from_doppler.m is now a standalone shared function (also used by
 % simulate_FRS_run.m) - see per_from_doppler.m.
+
+function [link_ok, fD, fD_residual, cat] = ue_doppler_state(sat_pos_t, sat_vel_t, ue_pos, ...
+    fc, c, PL_threshold, nadir_ref, cat_bounds_kHz)
+% Link check, raw Doppler, residual Doppler (after per-beam pre-compensation
+% toward nadir_ref) and residual-Doppler category for one visible UE at one
+% step. The single definition used by both the precompute and the optional
+% in-loop self-check (same operations, in the same order, as the former
+% in-loop code). Returns link_ok=false (and zeros) on path-loss outage.
+d = compute_distance(sat_pos_t, ue_pos);
+PL = compute_path_loss(d, fc, c);
+if PL > PL_threshold
+    link_ok = false; fD = 0; fD_residual = 0; cat = 0;
+    return;
+end
+link_ok = true;
+v_rel = sat_vel_t;
+r_rel = sat_pos_t - ue_pos;
+fD = calculate_doppler(fc, c, v_rel, r_rel);
+r_rel_nom = sat_pos_t - nadir_ref;
+fD_nom = calculate_doppler(fc, c, v_rel, r_rel_nom);
+fD_residual = fD - fD_nom;
+cat = doppler_category(fD_residual, cat_bounds_kHz);
+end
+
+function cat = doppler_category(fD_residual, cat_bounds_kHz)
+% 1=Clean, 2=Moderately, 3=Severely, 4=Critically Degraded.
+abs_fd_res_kHz = abs(fD_residual)/1e3;
+if abs_fd_res_kHz < cat_bounds_kHz(1)
+    cat = 1;
+elseif abs_fd_res_kHz < cat_bounds_kHz(2)
+    cat = 2;
+elseif abs_fd_res_kHz < cat_bounds_kHz(3)
+    cat = 3;
+else
+    cat = 4;
+end
+end
+
+function v = param_or_default(S, name, default)
+if isfield(S, name) && ~isempty(S.(name))
+    v = S.(name);
+else
+    v = default;
+end
+end

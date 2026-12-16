@@ -13,6 +13,7 @@ function stats = simulate_ThresholdBased_run(sim_time, dt, N_steps, N_UE, area_s
 % awareness at all, versus the additional granularity DAARS adds on top.
 
 if nargin < 18 || isempty(PERmodel)
+    % SNR0_dB is interpreted as Eb/N0 (per-bit) in dB.
     PERmodel = struct('SNR0_dB', 8, 'delta_f_SCS', 15e3, 'L_bits', 100);
 end
 if ~isfield(PERmodel, 'K_dB')
@@ -84,6 +85,7 @@ for t = 1:N_steps
         if slots_avail < Nrep, continue; end
 
         fading_dB = rician_fading_dB(PERmodel.K_dB);
+        % SNR0_dB is interpreted as Eb/N0 (per-bit) in dB.
         PER = per_from_doppler(fD_residual, PERmodel.SNR0_dB + fading_dB, ...
             PERmodel.delta_f_SCS, PERmodel.L_bits);
 

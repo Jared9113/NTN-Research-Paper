@@ -26,6 +26,7 @@ scale_values = [0.5, 1.0, 1.5];
 
 results = struct();
 for si = 1:numel(scale_values)
+    % SNR0_dB is interpreted as Eb/N0 (per-bit) in dB.
     PERmodel = struct('SNR0_dB', 8, 'delta_f_SCS', 15e3, 'L_bits', 100, ...
         'K_dB', 7, 'PER_scale', scale_values(si));
 

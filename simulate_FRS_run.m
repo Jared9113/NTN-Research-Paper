@@ -11,6 +11,7 @@ if nargin < 18 || isempty(PERmodel)
     % exactly) - must match so FRS and DAARS are compared under the same
     % channel model. See the comment in simulate_DAARS_run.m for why
     % this changed from an earlier SNR0=2dB default.
+    % SNR0_dB is interpreted as Eb/N0 (per-bit) in dB.
     PERmodel = struct('SNR0_dB', 8, 'delta_f_SCS', 15e3, 'L_bits', 100);
 end
 if ~isfield(PERmodel, 'K_dB')
@@ -111,6 +112,7 @@ for t = 1:N_steps
         % retries - a chase-combining bonus here was a stray addition
         % that didn't belong to this baseline's actual design.
         fading_dB = rician_fading_dB(PERmodel.K_dB);
+        % SNR0_dB is interpreted as Eb/N0 (per-bit) in dB.
         PER = per_from_doppler(fD_residual, PERmodel.SNR0_dB + fading_dB, ...
             PERmodel.delta_f_SCS, PERmodel.L_bits);
         PER = min(1, PER * PERmodel.PER_scale); % sensitivity-analysis hook, no-op at scale=1

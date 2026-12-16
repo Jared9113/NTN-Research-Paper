@@ -12,6 +12,7 @@
 clc; clear; close all
 
 % Same default operating point as simulate_DAARS_run.m / simulate_FRS_run.m
+% SNR0_dB is interpreted as Eb/N0 (per-bit) in dB.
 SNR0_dB = 8;
 delta_f_SCS = 15e3;
 L_bits = 100;
